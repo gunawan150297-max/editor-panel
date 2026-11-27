@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Editor Panel">
+<title>Editor Panel</title>
+<style>
+body{padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+body,body *{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+button,label.btn{touch-action:manipulation}
+#gulir{-webkit-overflow-scrolling:touch}
+#hasil{display:none;position:fixed;left:0;right:0;bottom:0;z-index:9;background:#111;padding:12px 12px calc(12px + env(safe-area-inset-bottom));gap:8px;flex-wrap:wrap}
+#hasil a{min-height:40px;padding:0 12px;border-radius:6px;background:#1565c0;color:#fff;text-decoration:none;display:flex;align-items:center}
+*{box-sizing:border-box}
+body{margin:0;position:fixed;left:0;right:0;top:0;height:100vh;height:100dvh;display:flex;flex-direction:column;background:#333;color:#fff;font:14px system-ui,sans-serif}
+.bar{display:flex;gap:5px;padding:6px;background:#1c1c1c;overflow-x:auto;flex:none}
+button,label.btn{flex:none;min-height:40px;padding:0 12px;border:0;border-radius:6px;background:#4a4a4a;color:#fff;font:inherit;display:flex;align-items:center}
+button.aktif{background:#1565c0}
+button:disabled{opacity:.4}
+#status{padding:5px 8px;background:#262626;flex:none;font-size:13px}
+#gulir{flex:1;overflow:auto;overscroll-behavior:contain}
+#panggung{position:relative;margin:0 auto;touch-action:pan-x pan-y}
+#panggung canvas{display:block;width:100%}
+.kotak{position:absolute;border:2px solid #00c853}
+.kotak b{position:absolute;left:0;top:0;background:#00c853;padding:1px 7px;font-size:12px}
+.kotak.pilih{border-color:#ff2020;z-index:2}
+.kotak.pilih b{background:#ff2020}
+.pegang{position:absolute;touch-action:none;background:#ff2020cc;border:2px solid #fff;border-radius:12px}
+.pegang.n,.pegang.s{left:50%;width:76px;height:26px;margin-left:-38px}
+.pegang.w,.pegang.e{top:50%;width:26px;height:76px;margin-top:-38px}
+.pegang.n{top:-14px}.pegang.s{bottom:-14px}.pegang.w{left:-4px}.pegang.e{right:-4px}
+#panggung.seret{touch-action:none;cursor:crosshair}
+#panggung.seret .kotak{pointer-events:none}
+#calon{position:absolute;border:2px dashed #ffab00;display:none;z-index:3}
+</style>
+</head>
+<body>
+<div class="bar">
+  <label class="btn">Pilih gambar<input id="pilih" type="file" accept="image/*" multiple hidden></label>
+  <button id="urung">Urungkan</button>
+  <button id="hapus">Hapus kotak</button>
+  <button id="simpan">Simpan ZIP</button>
+</div>
+<div class="bar">
+  <button data-mode="gulir" class="aktif">Gulir / Edit</button>
+  <button data-mode="baru">Kotak baru</button>
+  <button data-mode="teks">Hapus teks</button>
+</div>
+<div id="status">Pilih satu atau beberapa gambar panjang.</div>
+<div id="gulir"><div id="panggung"><div id="calon"></div></div></div>
+<div id="hasil">
+  <button id="bagikan">Bagikan / Simpan ke File</button>
+  <a id="unduh">Unduh ZIP</a>
+  <button id="tutup">Tutup</button>
+</div>
+<script>
+"use strict";
+// iPhone/iPad membatasi memori kanvas lebih ketat
+const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const BATAS = IOS ? 40e6 : 60e6;
+let berkasZip = null, alamatZip = "";
+const $ = id => document.getElementById(id);
+const panggung = $("panggung"), gulir = $("gulir"), calon = $("calon");
+let bagian = [], W = 0, H = 0, kotak = [], riwayat = [], pilih = null;
+let mode = "gulir", zoom = 1, berubah = false, sibuk = false;
+const status = t => $("status").textContent = t;
+const jepit = (v, a, b) => Math.max(a, Math.min(b, v));
+const jeda = () => new Promise(r => setTimeout(r, 20));
+function kanvas(w, h) { const c = document.createElement("canvas"); c.width = w; c.height = h; return c; }
+const konteks = c => c.getContext("2d", {willReadFrequently: true});
+
+/* ---------- strip: beberapa gambar yang diperlakukan sebagai satu gambar ---------- */
+function ambil(x, y, w, h) {
+  const c = kanvas(w, h), g = konteks(c);
+  for (const b of bagian)
+    if (b.y < y + h && b.y + b.c.height > y) g.drawImage(b.c, -x, b.y - y);
+  return c;
+}
+function taruh(sumber, x, y) {
+  for (const b of bagian)
+    if (b.y < y + sumber.height && b.y + b.c.height > y)
+      konteks(b.c).drawImage(sumber, x, y - b.y);
+}
+
+async function muat(files) {
+  const urut = [...files].sort((a, b) => a.name.localeCompare(b.name, undefined, {numeric: true}));
+  const gambar = [];
+  for (const f of urut) {
+    try { gambar.push(await createImageBitmap(f)); }
+    catch (e) { gambar.forEach(g => g.close()); throw new Error("Tidak bisa membuka " + f.name); }
+  }
+  const lebar = Math.max(...gambar.map(g => g.width));
+  const tinggi = gambar.map(g => Math.max(1, Math.round(g.height * lebar / g.width)));
+  if (lebar * tinggi.reduce((a, b) => a + b, 0) > BATAS) {
+    gambar.forEach(g => g.close());
+    throw new Error("Gambar terlalu banyak untuk HP. Pilih lebih sedikit sekaligus.");
+  }
+  bagian.forEach(b => { b.c.remove(); b.c.width = b.c.height = 0; });
+  bagian = []; W = lebar; H = 0;
+  gambar.forEach((g, i) => {
+    const c = kanvas(W, tinggi[i]), k = konteks(c);
+    k.fillStyle = "#fff"; k.fillRect(0, 0, W, tinggi[i]);
+    k.drawImage(g, 0, 0, W, tinggi[i]); g.close();
+    panggung.appendChild(c);
+    bagian.push({c, y: H}); H += tinggi[i];
+  });
+}
+
+/* ---------- deteksi panel ---------- */
+async function deteksi() {
+  const isi = new Float32Array(H + 1), hist = new Uint32Array(256), abu = new Uint8Array(W);
+  for (const [n, b] of bagian.entries()) {
+    status(`Mendeteksi panel ${n + 1}/${bagian.length}...`); await jeda();
+    const d = konteks(b.c).getImageData(0, 0, W, b.c.height).data;
+    for (let y = 0; y < b.c.height; y++) {
+      hist.fill(0);
+      for (let x = 0, i = y * W * 4; x < W; x++, i += 4) {
+        abu[x] = (d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000;
+        hist[abu[x]]++;
+      }
+      let tengah = 0, jumlah = 0;
+      while (tengah < 255 && (jumlah += hist[tengah]) <= W / 2) tengah++;
+      if (tengah >= 45 && tengah <= 215) { isi[b.y + y] = 1; continue; }
+      let beda = 0;
+      for (let v = 0; v < 256; v++) if (Math.abs(v - tengah) > 18) beda += hist[v];
+      isi[b.y + y] = beda / W;
+    }
+  }
+  const hasil = [];
+  let mulai = -1, puncak = 0;
+  for (let y = 0; y <= H; y++) {
+    if (isi[y] > 0.02) { if (mulai < 0) { mulai = y; puncak = 0; } puncak = Math.max(puncak, isi[y]); }
+    else if (mulai >= 0) {
+      if (y - mulai >= W * 0.3 && puncak >= 0.8) hasil.push([0, mulai, W, y]);
+      mulai = -1;
+    }
+  }
+  return hasil;
+}
+
+/* ---------- hapus teks ---------- */
+function dominan(d) {
+  const m = new Map(); let top = null;
+  for (let i = 0; i < d.length; i += 4) {
+    const key = (d[i] >> 3) << 10 | (d[i + 1] >> 3) << 5 | d[i + 2] >> 3;
+    let k = m.get(key); if (!k) m.set(key, k = [0, 0, 0, 0]);
+    k[0]++; k[1] += d[i]; k[2] += d[i + 1]; k[3] += d[i + 2];
+    if (!top || k[0] > top[0]) top = k;
+  }
+  return [1, 2, 3].map(i => Math.round(top[i] / top[0]));
+}
+function banjir(topeng, w, h, awal) { // tandai area bernilai 1 yang terhubung menjadi 2
+  if (topeng[awal] !== 1) return;
+  const antre = [awal]; topeng[awal] = 2;
+  while (antre.length) {
+    const p = antre.pop(), x = p % w;
+    for (const q of [x > 0 ? p - 1 : -1, x < w - 1 ? p + 1 : -1, p - w, p + w])
+      if (q >= 0 && q < w * h && topeng[q] === 1) { topeng[q] = 2; antre.push(q); }
+  }
+}
+function titikKosong(x, y) {
+  const x0 = Math.max(0, x - 20), y0 = Math.max(0, y - 20);
+  const w = Math.min(W, x + 21) - x0, h = Math.min(H, y + 21) - y0;
+  const d = konteks(ambil(x0, y0, w, h)).getImageData(0, 0, w, h).data, c = dominan(d);
+  let baik = [x, y], nilai = Infinity;
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+    const p = (j * w + i) * 4;
+    const jauh = Math.abs(d[p] - c[0]) + Math.abs(d[p + 1] - c[1]) + Math.abs(d[p + 2] - c[2]) > 18;
+    const v = (jauh ? 1e9 : 0) + (x0 + i - x) ** 2 + (y0 + j - y) ** 2;
+    if (v < nilai) { nilai = v; baik = [x0 + i, y0 + j]; }
+  }
+  return baik;
+}
+function cariBalon(x, y) {
+  const ay = Math.max(0, y - W), by = Math.min(H, y + W), h = by - ay;
+  const d = konteks(ambil(0, ay, W, h)).getImageData(0, 0, W, h).data;
+  const s = ((y - ay) * W + x) * 4, warna = [d[s], d[s + 1], d[s + 2]];
+  const m = new Uint8Array(W * h);
+  for (let p = 0; p < m.length; p++)
+    m[p] = Math.abs(d[p*4] - warna[0]) <= 28 && Math.abs(d[p*4+1] - warna[1]) <= 28 && Math.abs(d[p*4+2] - warna[2]) <= 28 ? 1 : 0;
+  banjir(m, W, h, (y - ay) * W + x);
+  let x0 = W, y0 = h, x1 = 0, y1 = 0;
+  for (let p = 0; p < m.length; p++) if (m[p] === 2) {
+    const i = p % W, j = (p / W) | 0;
+    x0 = Math.min(x0, i); y0 = Math.min(y0, j); x1 = Math.max(x1, i + 1); y1 = Math.max(y1, j + 1);
+  }
+  const lw = x1 - x0, th = y1 - y0;
+  if ((y0 === 0 && ay > 0) || (y1 === h && by < H) || lw > W * 0.92 || th > W * 0.9)
+    return {galat: "luas"};
+  if (Math.min(lw, th) < 12) return {galat: "huruf"};
+  // huruf = lubang yang tidak terhubung ke luar area balon
+  const ew = lw + 2, eh = th + 2, luar = new Uint8Array(ew * eh).fill(1);
+  for (let j = 0; j < th; j++) for (let i = 0; i < lw; i++)
+    if (m[(y0 + j) * W + x0 + i] === 2) luar[(j + 1) * ew + i + 1] = 0;
+  banjir(luar, ew, eh, 0);
+  return {x: x0, y: ay + y0, w: lw, h: th, warna, luar, ew};
+}
+function balonDekat(x, y) {
+  const arah = [[0, 0]];
+  for (const r of [8, 16, 24]) arah.push([0, -r], [0, r], [-r, 0], [r, 0]);
+  let hasil = null;
+  for (const [n, [dx, dy]] of arah.entries()) {
+    const a = cariBalon(...titikKosong(jepit(x + dx, 0, W - 1), jepit(y + dy, 0, H - 1)));
+    if (a.galat) { if (n === 0 && a.galat === "luas") return null; continue; }
+    if (n === 0 && Math.min(a.w, a.h) >= 40) return a;
+    if (a.x <= x && x < a.x + a.w && a.y <= y && y < a.y + a.h && (!hasil || a.w * a.h > hasil.w * hasil.h))
+      hasil = a;
+  }
+  return hasil;
+}
+function catatGambar(x, y, w, h) { riwayat.push({lama: ambil(x, y, w, h), x, y}); berubah = true; }
+function hapusTeks(x, y) {
+  const a = balonDekat(x, y);
+  if (!a) { status("Balon tidak dikenali. Seret kotak menutupi tulisannya."); return false; }
+  catatGambar(a.x, a.y, a.w, a.h);
+  const c = ambil(a.x, a.y, a.w, a.h), g = konteks(c), im = g.getImageData(0, 0, a.w, a.h);
+  for (let j = 0; j < a.h; j++) for (let i = 0; i < a.w; i++)
+    if (a.luar[(j + 1) * a.ew + i + 1] !== 2) im.data.set([...a.warna, 255], (j * a.w + i) * 4);
+  g.putImageData(im, 0, 0); taruh(c, a.x, a.y);
+  status("Teks dibersihkan. Kalau salah, tekan Urungkan.");
+  return true;
+}
+function timpa([x0, y0, x1, y1]) {
+  const w = x1 - x0, h = y1 - y0;
+  if (w < 3 || h < 3) return;
+  catatGambar(x0, y0, w, h);
+  const c = ambil(x0, y0, w, h), g = konteks(c);
+  g.fillStyle = `rgb(${dominan(g.getImageData(0, 0, w, h).data)})`;
+  g.fillRect(0, 0, w, h); taruh(c, x0, y0);
+}
+
+/* ---------- tampilan ---------- */
+const skala = () => panggung.clientWidth / W;
+const lebarPas = () => Math.min(gulir.clientWidth, 600);
+function susun() {
+  if (!W) return;
+  const posisi = gulir.scrollTop / (gulir.scrollHeight || 1);
+  panggung.style.width = Math.round(lebarPas() * zoom) + "px";
+  gulir.scrollTop = posisi * gulir.scrollHeight;
+  gambarKotak();
+}
+function letak(el, k) {
+  const s = skala();
+  Object.assign(el.style, {left: k[0] * s + "px", top: k[1] * s + "px",
+    width: (k[2] - k[0]) * s + "px", height: (k[3] - k[1]) * s + "px"});
+}
+const terurut = () => [...kotak].sort((a, b) => a[1] - b[1] || a[0] - b[0]);
+function gambarKotak() {
+  panggung.querySelectorAll(".kotak").forEach(e => e.remove());
+  terurut().forEach((k, n) => {
+    const el = document.createElement("div");
+    el.className = "kotak" + (k === pilih ? " pilih" : "");
+    el.innerHTML = `<b>${n + 1}</b>`;
+    el.onclick = () => { if (mode === "gulir") { pilih = pilih === k ? null : k; gambarKotak(); } };
+    if (k === pilih && mode === "gulir")
+      for (const t of "nswe") {
+        const p = document.createElement("i"); p.className = "pegang " + t; p.dataset.tepi = t;
+        p.onclick = e => e.stopPropagation(); el.appendChild(p);
+      }
+    letak(el, k); panggung.appendChild(el);
+  });
+  $("hapus").disabled = !pilih;
+  $("urung").disabled = !riwayat.length;
+}
+function catatKotak() { riwayat.push({kotak: kotak.map(k => [...k]), indeks: kotak.indexOf(pilih)}); berubah = true; }
+
+/* ---------- sentuhan dan mouse ---------- */
+let aksi = null, jari = null, otomatis = 0;
+function titik(e) {
+  const r = panggung.getBoundingClientRect(), s = skala();
+  return [jepit(Math.round((e.clientX - r.left) / s), 0, W), jepit(Math.round((e.clientY - r.top) / s), 0, H)];
+}
+const persegi = (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])];
+function gerak() {
+  if (!aksi || !jari) return;
+  const [x, y] = titik(jari);
+  if (aksi.tepi) {
+    if (!aksi.dicatat) { catatKotak(); aksi.dicatat = true; }
+    const k = pilih, t = aksi.tepi;
+    if (t === "n") k[1] = jepit(y, 0, k[3] - 5);
+    if (t === "s") k[3] = jepit(y, k[1] + 5, H);
+    if (t === "w") k[0] = jepit(x, 0, k[2] - 5);
+    if (t === "e") k[2] = jepit(x, k[0] + 5, W);
+    const el = panggung.querySelector(".kotak.pilih"); letak(el, k);
+  } else { calon.style.display = "block"; letak(calon, persegi(aksi.awal, [x, y])); }
+}
+function gulirOtomatis() {
+  if (!aksi) return;
+  if (jari) {
+    const r = gulir.getBoundingClientRect();
+    const arah = jari.clientY > r.bottom - 40 ? 1 : jari.clientY < r.top + 40 ? -1 : 0;
+    if (arah) { gulir.scrollTop += arah * 9; gerak(); }
+  }
+  otomatis = requestAnimationFrame(gulirOtomatis);
+}
+panggung.addEventListener("pointerdown", e => {
+  if (!W || aksi || !e.isPrimary || sibuk) return;
+  const tepi = e.target.dataset.tepi;
+  if (tepi) aksi = {tepi, dicatat: false};
+  else if (mode === "baru" || mode === "teks") aksi = {awal: titik(e), x: e.clientX, y: e.clientY};
+  else return;
+  e.preventDefault(); jari = null;
+  panggung.setPointerCapture(e.pointerId);
+  otomatis = requestAnimationFrame(gulirOtomatis);
+});
+panggung.addEventListener("pointermove", e => {
+  if (aksi) { jari = {clientX: e.clientX, clientY: e.clientY}; gerak(); }
+});
+function selesai(e, batal) {
+  if (!aksi) return;
+  const a = aksi; aksi = null; cancelAnimationFrame(otomatis); calon.style.display = "none";
+  if (!a.tepi && !batal) {
+    const k = persegi(a.awal, titik(e));
+    if (mode === "teks") {
+      // geseran kecil = ketuk (hapus otomatis), geseran besar = timpa kotak
+      if (Math.max(Math.abs(e.clientX - a.x), Math.abs(e.clientY - a.y)) < 10)
+        hapusTeks(Math.min(a.awal[0], W - 1), Math.min(a.awal[1], H - 1));
+      else timpa(k);
+    }
+    else if (Math.min(k[2] - k[0], k[3] - k[1]) * skala() >= 20) {
+      catatKotak(); kotak.push(k); pilih = k; aturMode("gulir");
+    }
+  }
+  gambarKotak();
+}
+panggung.addEventListener("pointerup", e => selesai(e, false));
+panggung.addEventListener("pointercancel", e => selesai(e, true));
+
+/* dua jari: cubit untuk zoom, geser untuk menggulir (di semua mode) */
+const ZOOM_MIN = 0.4, ZOOM_MAKS = 6;
+let cubit = null;
+const duaTitik = t => ({
+  x: (t[0].clientX + t[1].clientX) / 2, y: (t[0].clientY + t[1].clientY) / 2,
+  jarak: Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY) || 1
+});
+function batalAksi() {
+  if (!aksi) return;
+  const a = aksi; aksi = null; cancelAnimationFrame(otomatis); calon.style.display = "none";
+  if (a.tepi && a.dicatat) { // kembalikan tepi yang sempat tergeser
+    const r = riwayat.pop(); kotak = r.kotak; pilih = kotak[r.indeks] || null;
+  }
+  gambarKotak();
+}
+/* ubah zoom; titik gambar di bawah (dariX, dariY) dipindahkan ke (keX, keY) */
+function perbesar(faktor, dariX, dariY, keX, keY) {
+  let r = panggung.getBoundingClientRect();
+  const ix = (dariX - r.left) / r.width, iy = (dariY - r.top) / r.height;
+  zoom = jepit(zoom * faktor, ZOOM_MIN, ZOOM_MAKS);
+  panggung.style.width = Math.round(lebarPas() * zoom) + "px";
+  r = panggung.getBoundingClientRect();
+  gulir.scrollLeft += r.left + ix * r.width - keX;
+  gulir.scrollTop += r.top + iy * r.height - keY;
+  const el = panggung.querySelectorAll(".kotak");
+  terurut().forEach((k, n) => letak(el[n], k));
+}
+gulir.addEventListener("touchstart", e => {
+  if (!W || sibuk || e.touches.length < 2) return;
+  batalAksi();
+  cubit = duaTitik(e.touches);
+}, {passive: true});
+gulir.addEventListener("touchmove", e => {
+  if (!cubit || e.touches.length < 2) return;
+  e.preventDefault();
+  const t = duaTitik(e.touches);
+  perbesar(t.jarak / cubit.jarak, cubit.x, cubit.y, t.x, t.y);
+  cubit = t;
+}, {passive: false});
+for (const n of ["touchend", "touchcancel"])
+  gulir.addEventListener(n, e => { if (e.touches.length < 2) cubit = null; }, {passive: true});
+/* di komputer: Ctrl + roda mouse, atau cubit di touchpad */
+gulir.addEventListener("wheel", e => {
+  if (!W || !e.ctrlKey) return;
+  e.preventDefault();
+  perbesar(Math.exp(-e.deltaY * 0.003), e.clientX, e.clientY, e.clientX, e.clientY);
+}, {passive: false});
+
+const petunjuk = {
+  gulir: "Geser untuk menggulir. Ketuk kotak, lalu seret pegangan merah. Cubit untuk zoom.",
+  baru: "Seret untuk membuat kotak. Dua jari: gulir atau cubit untuk zoom.",
+  teks: "Ketuk balon, atau seret kotak menutupi tulisan. Dua jari: gulir atau cubit untuk zoom."
+};
+function aturMode(m) {
+  mode = m;
+  document.querySelectorAll("[data-mode]").forEach(b => b.classList.toggle("aktif", b.dataset.mode === m));
+  panggung.className = m === "baru" || m === "teks" ? "seret" : "";
+  if (m !== "gulir") pilih = null;
+  if (W) { gambarKotak(); status(petunjuk[m]); }
+}
+document.querySelectorAll("[data-mode]").forEach(b => b.onclick = () => aturMode(b.dataset.mode));
+
+/* ---------- tombol ---------- */
+$("pilih").onchange = async e => {
+  const files = [...e.target.files]; e.target.value = "";
+  if (!files.length || sibuk) return;
+  if (berubah && !confirm("Koreksi belum disimpan. Lanjutkan?")) return;
+  sibuk = true;
+  try {
+    status("Memuat gambar..."); await jeda();
+    await muat(files);
+    kotak = []; riwayat = []; pilih = null; berubah = false; zoom = 1; susun();
+    kotak = await deteksi(); gulir.scrollTop = 0; aturMode("gulir");
+    status(`${files.length} gambar, ${kotak.length} kotak. ${petunjuk.gulir}`);
+  } catch (x) { status(x.message); alert(x.message); }
+  sibuk = false;
+};
+$("hapus").onclick = () => {
+  if (!pilih || sibuk) return;
+  catatKotak(); kotak.splice(kotak.indexOf(pilih), 1); pilih = null; gambarKotak();
+};
+$("urung").onclick = () => {
+  const r = riwayat.pop(); if (!r || sibuk) return;
+  if (r.kotak) kotak = r.kotak; else taruh(r.lama, r.x, r.y);
+  pilih = null; berubah = true; gambarKotak();
+};
+/* ---------- ZIP tanpa kompresi (PNG sudah terkompresi) ---------- */
+const tabel = Array.from({length: 256}, (_, n) => {
+  for (let i = 0; i < 8; i++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
+  return n >>> 0;
+});
+function crc32(d) { let c = ~0; for (const v of d) c = tabel[(c ^ v) & 255] ^ (c >>> 8); return ~c >>> 0; }
+function buatZip(daftar) {
+  const isi = [], pusat = []; let posisi = 0, ukuranPusat = 0;
+  const kepala = n => { const a = new Uint8Array(n); return [a, new DataView(a.buffer)]; };
+  for (const {nama, data} of daftar) {
+    const nm = new TextEncoder().encode(nama), crc = crc32(data);
+    const [l, lv] = kepala(30);
+    lv.setUint32(0, 0x04034b50, true); lv.setUint16(4, 20, true); lv.setUint16(12, 33, true);
+    lv.setUint32(14, crc, true); lv.setUint32(18, data.length, true); lv.setUint32(22, data.length, true);
+    lv.setUint16(26, nm.length, true);
+    const [p, pv] = kepala(46);
+    pv.setUint32(0, 0x02014b50, true); pv.setUint16(4, 20, true); pv.setUint16(6, 20, true);
+    pv.setUint16(14, 33, true); pv.setUint32(16, crc, true); pv.setUint32(20, data.length, true);
+    pv.setUint32(24, data.length, true); pv.setUint16(28, nm.length, true); pv.setUint32(42, posisi, true);
+    isi.push(l, nm, data); pusat.push(p, nm);
+    posisi += 30 + nm.length + data.length; ukuranPusat += 46 + nm.length;
+  }
+  const [a, av] = kepala(22);
+  av.setUint32(0, 0x06054b50, true); av.setUint16(8, daftar.length, true); av.setUint16(10, daftar.length, true);
+  av.setUint32(12, ukuranPusat, true); av.setUint32(16, posisi, true);
+  return new Blob([...isi, ...pusat, a], {type: "application/zip"});
+}
+$("simpan").onclick = async () => {
+  if (sibuk) return;
+  if (!kotak.length) return alert("Belum ada kotak untuk disimpan.");
+  sibuk = true;
+  try {
+    const daftar = [], urut = terurut();
+    for (const [n, k] of urut.entries()) {
+      status(`Menyiapkan ${n + 1}/${urut.length}...`);
+      const c = ambil(k[0], k[1], k[2] - k[0], k[3] - k[1]);
+      const blob = await new Promise(r => c.toBlob(r, "image/png"));
+      if (!blob) throw new Error("Gagal membuat gambar nomor " + (n + 1));
+      daftar.push({nama: String(n + 1).padStart(4, "0") + ".png", data: new Uint8Array(await blob.arrayBuffer())});
+      c.width = c.height = 0;
+    }
+    siapkanHasil(buatZip(daftar), `panel_${Date.now()}.zip`);
+    status(`${daftar.length} gambar siap. Pilih cara menyimpan di bawah.`);
+  } catch (x) { status(x.message); alert(x.message); }
+  sibuk = false;
+};
+/* Safari: menu Bagikan harus dipanggil langsung dari ketukan, jadi dipisah dari proses ZIP */
+function siapkanHasil(blob, nama) {
+  if (alamatZip) URL.revokeObjectURL(alamatZip);
+  alamatZip = URL.createObjectURL(blob);
+  berkasZip = new File([blob], nama, {type: "application/zip"});
+  Object.assign($("unduh"), {href: alamatZip, download: nama});
+  $("bagikan").style.display = navigator.canShare && navigator.canShare({files: [berkasZip]}) ? "" : "none";
+  $("hasil").style.display = "flex";
+}
+$("bagikan").onclick = async () => {
+  try { await navigator.share({files: [berkasZip]}); berubah = false; }
+  catch (x) { if (x.name !== "AbortError") alert("Bagikan gagal. Coba Unduh ZIP."); }
+};
+$("unduh").onclick = () => { berubah = false; };
+$("tutup").onclick = () => { $("hasil").style.display = "none"; };
+document.addEventListener("gesturestart", e => e.preventDefault());
+if ("serviceWorker" in navigator && location.protocol === "https:")
+  navigator.serviceWorker.register("sw.js").catch(() => {});
+window.addEventListener("beforeunload", e => { if (berubah) e.preventDefault(); });
+window.addEventListener("resize", () => { if (!aksi) susun(); });
+$("hapus").disabled = $("urung").disabled = true;
+</script>
+</body>
+</html>
