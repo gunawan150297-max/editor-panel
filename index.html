@@ -18,6 +18,7 @@ body{margin:0;position:fixed;left:0;right:0;top:0;height:100vh;height:100dvh;dis
 .bar{display:flex;gap:5px;padding:6px;background:#1c1c1c;overflow-x:auto;flex:none}
 button,label.btn{flex:none;min-height:40px;padding:0 12px;border:0;border-radius:6px;background:#4a4a4a;color:#fff;font:inherit;display:flex;align-items:center}
 button.aktif{background:#1565c0}
+select{flex:none;min-height:40px;border:0;border-radius:6px;background:#4a4a4a;color:#fff;font:inherit;padding:0 6px}
 button:disabled{opacity:.4}
 #status{padding:5px 8px;background:#262626;flex:none;font-size:13px}
 #gulir{flex:1;overflow:auto;overscroll-behavior:contain}
@@ -43,6 +44,10 @@ button:disabled{opacity:.4}
   <button id="urung">Urungkan</button>
   <button id="hapus">Hapus kotak</button>
   <button id="simpan">Simpan ZIP</button>
+  <select id="format" title="Format gambar hasil">
+    <option value="jpg">JPG (kecil)</option>
+    <option value="png">PNG (besar)</option>
+  </select>
 </div>
 <div class="bar">
   <button data-mode="gulir" class="aktif">Gulir / Edit</button>
@@ -82,7 +87,7 @@ const pengamat = new IntersectionObserver(daftar => {
     b.terlihat = m.isIntersecting;
     if (b.terlihat) buka(b).then(rapikan, () => {});
   }
-}, {root: gulir, rootMargin: "150% 0px"});
+}, {root: gulir, rootMargin: "100% 0px"});
 
 function buka(b) {
   b.pakai = ++jam;
@@ -146,13 +151,54 @@ function taruh(sumber, x, y) {
     }
 }
 
+/* ukuran gambar dari header file (PNG, JPG, GIF, WebP); null jika tidak yakin */
+async function ukuranCepat(f) {
+  const d = new DataView(await f.slice(0, 131072).arrayBuffer()), n = d.byteLength;
+  const u8 = i => d.getUint8(i), teks = (i, k) => String.fromCharCode(...Array.from({length: k}, (_, j) => u8(i + j)));
+  if (n < 30) return null;
+  if (d.getUint32(0) === 0x89504e47) return [d.getUint32(16), d.getUint32(20)];
+  if (teks(0, 4) === "GIF8") return [d.getUint16(6, true), d.getUint16(8, true)];
+  if (teks(0, 4) === "RIFF" && teks(8, 4) === "WEBP") {
+    const jenis = teks(12, 4);
+    if (jenis === "VP8 ") return [d.getUint16(26, true) & 0x3fff, d.getUint16(28, true) & 0x3fff];
+    if (jenis === "VP8L") { const b = d.getUint32(21, true); return [(b & 0x3fff) + 1, ((b >> 14) & 0x3fff) + 1]; }
+    if (jenis === "VP8X") return [1 + (u8(24) | u8(25) << 8 | u8(26) << 16), 1 + (u8(27) | u8(28) << 8 | u8(29) << 16)];
+    return null;
+  }
+  if (d.getUint16(0) !== 0xffd8) return null;
+  for (let i = 2; i + 9 < n;) {
+    if (u8(i) !== 0xff) return null;
+    const m = u8(i + 1);
+    if (m === 0xff) { i++; continue; }
+    const pjg = d.getUint16(i + 2);
+    if (m === 0xe1 && teks(i + 4, 4) === "Exif") {  // gambar diputar lewat EXIF: biar browser yang menghitung
+      const t = i + 10, le = d.getUint16(t) === 0x4949;
+      if (t + 8 > n) return null;
+      const ifd = t + d.getUint32(t + 4, le);
+      if (ifd + 2 > n) return null;
+      for (let k = 0, jml = d.getUint16(ifd, le); k < jml; k++) {
+        const e = ifd + 2 + k * 12;
+        if (e + 10 > n) return null;
+        if (d.getUint16(e, le) === 0x0112 && d.getUint16(e + 8, le) > 1) return null;
+      }
+    }
+    if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc)
+      return [d.getUint16(i + 7), d.getUint16(i + 5)];
+    i += 2 + pjg;
+  }
+  return null;
+}
 async function muat(files) {
   const urut = [...files].sort((a, b) => a.name.localeCompare(b.name, undefined, {numeric: true}));
   const ukuran = [];
   for (const [n, f] of urut.entries()) {
-    if (n % 10 === 0) { status(`Membaca gambar ${n + 1}/${urut.length}...`); await jeda(); }
-    try { const g = await createImageBitmap(f); ukuran.push([g.width, g.height]); g.close(); }
-    catch (e) { throw new Error("Tidak bisa membuka " + f.name); }
+    if (n % 25 === 0) { status(`Membaca gambar ${n + 1}/${urut.length}...`); await jeda(); }
+    let u = null;
+    try { u = await ukuranCepat(f); } catch (e) {}
+    if (!u || !u[0] || !u[1])
+      try { const g = await createImageBitmap(f); u = [g.width, g.height]; g.close(); }
+      catch (e) { throw new Error("Tidak bisa membuka " + f.name); }
+    ukuran.push(u);
   }
   bagian.forEach(b => { pengamat.unobserve(b.el); b.el.remove(); if (b.c) b.c.width = b.c.height = 0; });
   bagian = []; W = Math.max(...ukuran.map(u => u[0])); H = 0;
@@ -308,12 +354,10 @@ function susun() {
   const posisi = gulir.scrollTop / (gulir.scrollHeight || 1);
   panggung.style.width = Math.round(lebarPas() * zoom) + "px";
   gulir.scrollTop = posisi * gulir.scrollHeight;
-  gambarKotak();
 }
-function letak(el, k) {
-  const s = skala();
-  Object.assign(el.style, {left: k[0] * s + "px", top: k[1] * s + "px",
-    width: (k[2] - k[0]) * s + "px", height: (k[3] - k[1]) * s + "px"});
+function letak(el, k) {  // dalam persen, jadi ikut berubah sendiri saat zoom
+  Object.assign(el.style, {left: k[0] / W * 100 + "%", top: k[1] / H * 100 + "%",
+    width: (k[2] - k[0]) / W * 100 + "%", height: (k[3] - k[1]) / H * 100 + "%"});
 }
 const terurut = () => [...kotak].sort((a, b) => a[1] - b[1] || a[0] - b[0]);
 function gambarKotak() {
@@ -426,8 +470,6 @@ function perbesar(faktor, dariX, dariY, keX, keY) {
   r = panggung.getBoundingClientRect();
   gulir.scrollLeft += r.left + ix * r.width - keX;
   gulir.scrollTop += r.top + iy * r.height - keY;
-  const el = panggung.querySelectorAll(".kotak");
-  terurut().forEach((k, n) => letak(el[n], k));
 }
 gulir.addEventListener("touchstart", e => {
   if (!W || sibuk || e.touches.length < 2) return;
@@ -520,22 +562,24 @@ function buatZip(daftar) {
   av.setUint32(12, ukuranPusat, true); av.setUint32(16, posisi, true);
   return new Blob([...isi, ...pusat, a], {type: "application/zip"});
 }
+try { $("format").value = localStorage.getItem("formatSimpan") || "jpg"; } catch (e) {}
+$("format").onchange = () => { try { localStorage.setItem("formatSimpan", $("format").value); } catch (e) {} };
 $("simpan").onclick = async () => {
   if (sibuk) return;
   if (!kotak.length) return alert("Belum ada kotak untuk disimpan.");
   sibuk = true;
   try {
-    const daftar = [], urut = terurut();
+    const daftar = [], urut = terurut(), jpg = $("format").value === "jpg";
     for (const [n, k] of urut.entries()) {
       status(`Menyiapkan ${n + 1}/${urut.length}...`);
       const lepas = await siapkan(k[1], k[3]);
       let c;
       try { c = ambil(k[0], k[1], k[2] - k[0], k[3] - k[1]); } finally { lepas(); }
-      const blob = await new Promise(r => c.toBlob(r, "image/png"));
+      const blob = await new Promise(r => jpg ? c.toBlob(r, "image/jpeg", 0.92) : c.toBlob(r, "image/png"));
       c.width = c.height = 0;
       if (!blob) throw new Error("Gagal membuat gambar nomor " + (n + 1));
       const byte = new Uint8Array(await blob.arrayBuffer());
-      daftar.push({nama: String(n + 1).padStart(4, "0") + ".png", data: blob, crc: crc32(byte), panjang: byte.length});
+      daftar.push({nama: String(n + 1).padStart(4, "0") + (jpg ? ".jpg" : ".png"), data: blob, crc: crc32(byte), panjang: byte.length});
     }
     siapkanHasil(buatZip(daftar), `panel_${Date.now()}.zip`);
     status(`${daftar.length} gambar siap. Pilih cara menyimpan di bawah.`);

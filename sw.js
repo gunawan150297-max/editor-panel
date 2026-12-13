@@ -1,6 +1,6 @@
 // Menyimpan halaman supaya bisa dibuka tanpa internet setelah kunjungan pertama.
 // Saat online selalu mengambil versi terbaru.
-const NAMA = "editor-panel-v3";
+const NAMA = "editor-panel-v4";
 self.addEventListener("install", e => {
   e.waitUntil(caches.open(NAMA).then(c => c.addAll(["./", "./index.html"])).then(() => self.skipWaiting()));
 });
